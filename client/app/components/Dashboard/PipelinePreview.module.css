@@ -1,0 +1,99 @@
+.pipelineContainer {
+  padding: var(--mantine-spacing-sm);
+  overflow-x: auto;
+}
+
+.stepBox {
+  min-width: 100px;
+  max-width: 150px;
+  text-align: center;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+/* Canonical category IDs with colors matching CATEGORIES in types.ts */
+
+/* data-collection: #3B82F6 (blue) */
+.stepBox[data-type='data-collection'] {
+  background-color: #EFF6FF;
+  border-color: #3B82F6;
+}
+
+.stepBox[data-type='data-collection']:hover {
+  background-color: #DBEAFE;
+}
+
+/* data-preprocessing: #8B5CF6 (purple) */
+.stepBox[data-type='data-preprocessing'] {
+  background-color: #F5F3FF;
+  border-color: #8B5CF6;
+}
+
+.stepBox[data-type='data-preprocessing']:hover {
+  background-color: #EDE9FE;
+}
+
+/* training: #F59E0B (amber) */
+.stepBox[data-type='training'] {
+  background-color: #FFFBEB;
+  border-color: #F59E0B;
+}
+
+.stepBox[data-type='training']:hover {
+  background-color: #FEF3C7;
+}
+
+/* inference: #10B981 (green) */
+.stepBox[data-type='inference'] {
+  background-color: #ECFDF5;
+  border-color: #10B981;
+}
+
+.stepBox[data-type='inference']:hover {
+  background-color: #D1FAE5;
+}
+
+/* visualization: #06B6D4 (cyan) */
+.stepBox[data-type='visualization'] {
+  background-color: #ECFEFF;
+  border-color: #06B6D4;
+}
+
+.stepBox[data-type='visualization']:hover {
+  background-color: #CFFAFE;
+}
+
+/* detection: #EF4444 (red) */
+.stepBox[data-type='detection'] {
+  background-color: #FEF2F2;
+  border-color: #EF4444;
+}
+
+.stepBox[data-type='detection']:hover {
+  background-color: #FEE2E2;
+}
+
+/* classification: #6366F1 (indigo) */
+.stepBox[data-type='classification'] {
+  background-color: #EEF2FF;
+  border-color: #6366F1;
+}
+
+.stepBox[data-type='classification']:hover {
+  background-color: #E0E7FF;
+}
+
+/* shapefile: #84CC16 (lime) */
+.stepBox[data-type='shapefile'] {
+  background-color: #F7FEE7;
+  border-color: #84CC16;
+}
+
+.stepBox[data-type='shapefile']:hover {
+  background-color: #ECFCCB;
+}
+
+.arrow {
+  color: var(--mantine-color-gray-5);
+  flex-shrink: 0;
+}

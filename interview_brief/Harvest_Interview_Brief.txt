@@ -1,0 +1,1548 @@
+================================================================================
+HARVEST — INTERVIEW / CODEBASE BRIEF FOR PERPLEXITY
+Keep this private. Attach this file in Perplexity, then use the prompt at the end.
+================================================================================
+
+######## 00_START_HERE ########
+
+# Upload these files to the AI (no zip needed)
+
+## Recommended order
+1. `00_START_HERE.md` (this file)
+2. `PROJECT_DATA_FLOW.md` — **main architecture + data flow** (also available as `.txt`)
+3. `publicReadme.md` — product UX / how users use Harvest
+4. `Object-detection-readme.md` — few-shot OD pipeline
+5. `API_ROUTES.md` — every Flask endpoint
+6. `TESTING_GUIDE.md` — how the system is tested
+7. `DEV_SETUP.md` — local/dev setup quirks
+8. `CONTENTS.md` — what was in the full code pack
+
+## What to tell the model
+Paste or attach the files above, then say:
+
+> You are helping me prepare for a software engineering interview about the Harvest digital-agriculture platform (ICICLE / Tapis). Read PROJECT_DATA_FLOW.md first, then the other docs. Be ready to explain: architecture, tech stack, auth (Tapis JWT), pipeline lifecycle, how Flask + Postgres + Tapis Jobs/HPC interact, object detection → classifier → shapefile flow, and important code nuances. Quiz me and also answer deep dive questions.
+
+## If you still need source code
+- Prefer a **GitHub repo link** (best for full nuance)
+- Or upload individual files from the `Harvet/` folder (`.py`, `.tsx`, `.md`) — not the zip
+- Priority source files if the model allows only a few:
+  1. `server/flask_server.py`
+  2. `server/db.py`
+  3. `server/steps.py`
+  4. `client/app/utils/utils.tsx`
+  5. `client/app/routes/dashboard.tsx`
+
+
+######## PROJECT_DATA_FLOW ########
+
+# Harvest — Project Data Flow, Architecture & Working Guide
+
+This document explains how **Harvest** works end-to-end: product purpose, tech stack, request/data flow, and where each nuance lives in the code. Use it together with the curated source in this `Harvet/` folder.
+
+---
+
+## 1. What Harvest is
+
+**Harvest** is an ICICLE digital-agriculture web platform. Stakeholders:
+
+1. Upload / browse farm imagery on **HPC storage** (via Tapis Files)
+2. Build **pipelines** (or reusable **workflows**) that:
+   - Preprocess drone imagery (geo-tie crops with shapefile + drone CSV)
+   - Train classifiers on GPU HPC
+   - Run inference
+   - Run **object detection** (OWLv2, Grounding DINO, YOLOE, SAM3, … from Patra catalog)
+   - Run **classification** on detection crops (e.g. DINOv3)
+   - Generate **shapefile / heatmap** outputs for spraying / residue maps
+3. Poll job status and download results
+
+Harvest is primarily an **orchestrator**. Heavy ML runs as **Tapis Jobs** (Apptainer/SIF on systems like Pitzer, Expanse, Ascend, Cardinal). Postgres holds pipeline/workflow state; files and models live on Tapis systems.
+
+**Entry for users:** Tapis UI plugin at `https://icicleai.tapis.io` → Harvest sidebar.
+
+---
+
+## 2. Tech stack
+
+| Layer | Technology |
+|--------|------------|
+| Frontend | Remix 2 + Vite 5, React 18, TypeScript, Mantine 7, MUI, axios, react-query, react-cookie |
+| Tapis UI libs | `@tapis/tapisui-api`, `tapisui-common`, `tapisui-hooks` (file browser, auth) |
+| Backend API | Flask 2.3 + flask-cors — **entry: `server/flask_server.py`** (port **11111**) |
+| Auth | Tapis OAuth / JWT (`Tapis-Token` header; cookies `tapis-token` / `X-Tapis-Token`) |
+| Database | PostgreSQL via `psycopg2` pool (`server/db.py`) |
+| Job submission | Tapis Jobs API `POST /v3/jobs/submit` (`server/steps.py`) |
+| Files | Tapis Files API (`/v3/files/ops`, `/v3/files/content`) |
+| Secrets | Tapis Security Vault (Hugging Face tokens) |
+| Model catalog | Patra (`patraserver` / `patrabackend` on Tapis pods) |
+| Geo / CV | OpenCV, geopandas, fiona, Pillow, numpy, pandas |
+| Annotation assist | SAM3 service `sam3-sailab.nrp-nautilus.io` |
+| Containers | Docker (Rocky + conda + npm); Apptainer `.def` under `Parth_contribution/` |
+| Python env | Conda from `harvest.yml` (env names like `digag` / `harvestdb`) |
+| Process start | `entrypoint.sh` → Remix client `:3000` + Flask `:11111` |
+
+**Not the main entry:** `server/app.py` is an older/simpler Flask stub. Production logic is in `flask_server.py`.
+
+---
+
+## 3. High-level architecture
+
+```
+┌──────────────────────┐   JWT (cookie → Tapis-Token header)   ┌──────────────────────┐
+│  Remix Client        │ ────────────────────────────────────► │  Flask API           │
+│  client/ (port 3000) │ ◄──────── JSON / images / status ──── │  flask_server.py     │
+│                      │                                       │  port 11111          │
+└──────────┬───────────┘                                       └──────────┬───────────┘
+           │ TapisProvider (browse files in browser)                      │
+           ▼                                                              ▼
+┌──────────────────────┐                                       ┌──────────────────────┐
+│  icicleai.tapis.io   │ ◄── jobs.submit / files / vault ──────│  steps.py            │
+│  OAuth + Files + Jobs│                                       │  TapisUtil.py        │
+└──────────────────────┘                                       └──────────┬───────────┘
+                                                                          │
+           ┌──────────────────────┐                                       ▼
+           │  PostgreSQL          │◄── pipeline / workflow / OD state ── db.py
+           │  (pipeline configs,  │                            ┌──────────────────────┐
+           │   job ids, steps)    │                            │  HPC (SLURM GPU)     │
+           └──────────────────────┘                            │  Apptainer SIF apps  │
+                                                               │  → results on FS     │
+                                                               └──────────────────────┘
+```
+
+---
+
+## 4. End-to-end request lifecycle
+
+### 4.1 Login / session
+
+1. User opens Harvest from Tapis UI (or hits Flask `/tapisui-entry?jwt=...`).
+2. Flask sets cookies and redirects to the frontend (`FRONT_URL`).
+3. Client reads JWT from `tapis-token` cookie (`access_token`) via helpers in `client/app/utils/utils.tsx` (`getC`, `fetchAndReturnData`, `SubmitData`).
+4. Every Flask call sends header: `Tapis-Token: <jwt>`.
+
+**Nuance:** Browser also talks to Tapis **directly** (file explorer) through `@tapis/tapisui-*`. Flask is used when server-side vault, job submit, DB, or file proxy is needed.
+
+### 4.2 Dashboard → create pipeline
+
+1. `dashboard.tsx` loads pipelines (`GET /pipelines`) and workflows (`GET /workflows`, `/workflows/shared`).
+2. `NewPipeline` posts step flags to `POST /newpipe/<id>` → `db.create_pipeline()` stores which steps are enabled (preprocess, train, infer, object_detector, classifier, shapefile, …).
+3. User is routed into Remix file-based routes under `pipeline.$pipeid.*`.
+
+### 4.3 Configure a step (classic ML example: training)
+
+1. Route e.g. `pipeline.$pipeid.training.model-sel.tsx` collects form fields (system, data path, LR, batch, epochs, GPUs, algorithm, base model).
+2. Client posts to Flask (`/settrain/<ids>`, labeling via `/label/<ids>`, etc.).
+3. `db.py` persists training config / labels.
+4. A step runner in `steps.py` builds a Tapis job JSON (appId, execSystem, queue, container image via postit URL, env including HF token from vault) and submits.
+5. Overview / progress UI polls `/get_job_status/<job_id>`, `/updatejobs/<id>/<step>`, or pipeline-specific status endpoints.
+6. On success, model is downloadable and appears for later inference.
+
+### 4.4 Inference / preprocess / visualization
+
+| Step | Typical Flask surface | Notes |
+|------|----------------------|--------|
+| Preprocess | `/setpre/<ids>` | Needs image dir + shapefile dir + drone CSV |
+| Image crop | `/img-crop/<ids>` | Standalone data prep |
+| Extract frames | `/extract-frames/<ids>` | ARA video stream frames |
+| Inference | `/api/pipeline/<pipeId>/inf/submit` | Uses user-trained models |
+| Visualization | `/setvis`, gallery/heatmap APIs | Needs preprocess + inference in same pipeline |
+| Heatmap / shapefile | `/api/pipeline/.../heatmap/*`, `/shapefile/generate` | Geospatial spray/residue maps |
+
+### 4.5 Object detector → classifier → shapefile (modern path)
+
+1. Configure OD: `POST /api/pipeline/<pipeId>/object_detector/configure` (model from Patra, classes/terms, paths).
+2. Submit: `POST .../object_detector/submit` → `steps.ObjectDetector` → Tapis job.
+3. Poll: `.../object_detector/status`; download JSON: `.../object_detector/download`.
+4. Classifier setup/crop/configure → submit classifier job (uses OD boxes + reference patches).
+5. Shapefile generate from detection/classification JSON → grid polygons / maps.
+
+### 4.6 Few-shot object-detection flow (separate Remix routes)
+
+Documented in `Object-detection-readme.md`. Routes under `object-detection.*`:
+
+1. Annotate images (canvas + optional SAM3 assist)
+2. Build class supports
+3. Configure & run detection
+4. Configure & run classification
+
+Flask helpers include `/generate_class_supports/<ids>`, `/object-detection/...`, `/object-classification/...`, query-image configuration updates.
+
+### 4.7 Workflows
+
+Workflows are reusable step templates stored in Postgres:
+
+- CRUD: `/workflows`, `/workflows/<wid>`
+- Share / publish review: publish-request endpoints
+- Execute: `POST /workflows/<wid>/execute` materializes a pipeline from the template
+
+UI: `workflow-builder.tsx` + `components/WorkflowBuilder/`.
+
+---
+
+## 5. Where state lives
+
+| Concern | Store | Code |
+|---------|--------|------|
+| Pipeline step flags, train/infer/OD/classifier configs, job IDs | **PostgreSQL** | `server/db.py` |
+| In-memory pipeline objects (legacy / secondary) | Process memory | `Pipeline.py`, `PipelineManager.py` |
+| Images, models, result JSON, shapefiles | **Tapis system FS** (scratch/project) | Tapis Files + Flask proxies (`/get_file`, `/get_img`, …) |
+| HF gated-model tokens | **Tapis Vault** | vault routes in `flask_server.py`; `hfTokenManager.ts` |
+| Auth session | Cookies + JWT | `root.tsx`, `utils.tsx`, `/tapisui-entry` |
+
+**Interview nuance:** Harvest does not “own” the datasets long-term in app storage; the DB is a **control plane**, Tapis FS is the **data plane**.
+
+---
+
+## 6. Client ↔ server conventions (critical nuances)
+
+File: `client/app/utils/utils.tsx`
+
+- **API base URL** is hardcoded: `https://127.0.0.1:11111`
+  - Docker/prod builds often `sed`-replace this with the pod host (e.g. `harvest.pods.icicleai.tapis.io`)
+- Auth header name: **`Tapis-Token`** (not `Authorization: Bearer` in most places)
+- Cookie shapes:
+  - `tapis-token` → JSON with `access_token`
+  - also checks `X-Tapis-Token` / `token`
+- Remix loaders often extract JWT server-side with `getC(cookieHeader)` then call Flask
+- SAM3 annotation URL: `https://sam3-sailab.nrp-nautilus.io`
+
+File: `client/app/root.tsx`
+
+- Mantine theme + TapisProvider + cookie provider wrap the app
+
+---
+
+## 7. Backend module map
+
+| File | Role |
+|------|------|
+| `flask_server.py` | **All** HTTP routes: auth, pipelines, workflows, OD/classifier, Patra, vault, files, jobs, heatmaps |
+| `db.py` | Connection pool, schema helpers, CRUD for pipelines/workflows/OD state |
+| `steps.py` | Job runner classes: Preprocess, Semisupervised, Inference, ObjectDetector, Classifier, Heatmap, … — builds Tapis payloads |
+| `TapisUtil.py` | Thin helpers around Tapis client usage |
+| `acl.py` | Access control helpers |
+| `pipelines.py` | Pipeline-related helpers used by Flask |
+| `job_scripts/` | SLURM / script writer / scheduler pieces for HPC |
+| `Parth_contribution/*.py` + `*.def` | What actually runs **inside** Apptainer on GPU nodes (classifier, shapefile) |
+| `InfWorker.py` / `TrainWorker.py` / `PreWorker.py` | Older worker-style paths for classic infer/train/pre |
+| `app.py` | Legacy stub — do not confuse with production entry |
+
+---
+
+## 8. Frontend route map (Remix file-based)
+
+| Route pattern | Purpose |
+|---------------|---------|
+| `dashboard.tsx` | Home: create pipeline, list pipelines/workflows |
+| `pipeline.$pipeid.tsx` | Pipeline shell / layout |
+| `pipeline.$pipeid.overview.tsx` | Status / downloads |
+| `pipeline.$pipeid.training.*` | Model select → label → progress |
+| `pipeline.$pipeid.inference.*` | Model select → progress |
+| `pipeline.$pipeid.preprocessing.*` | Data collect / crop / progress |
+| `pipeline.$pipeid.object_detector.*` | Configure → progress → download |
+| `pipeline.$pipeid.classifier.*` | Setup → crop → configure → progress |
+| `pipeline.$pipeid.shapefile.*` | Generate → progress → visualize |
+| `pipeline.$pipeid.visualization.*` | Gallery / heatmap |
+| `pipeline.$pipeid.data-mov.extract-frames.tsx` | Frame extraction |
+| `object-detection*.tsx` | Few-shot OD multi-step flow |
+| `workflow-builder.tsx` | Visual workflow authoring |
+
+Key components: `NewPipeline`, `ModelSelector` / `PatraModelCards`, `FileExplorer`, `ImageAnnotation`, `WorkflowBuilder`, `PipelineContext`.
+
+---
+
+## 9. Product capability → code path cheat sheet
+
+### Training
+
+Dashboard → Training (+ optional Preprocess) → model params → optional labeler → Tapis train job → overview → downloadable model.
+
+**Code:** `pipeline.$pipeid.training.*` → `/settrain`, `/label` → `steps` train/semisupervised → `db` trainstat.
+
+### Inference
+
+Dashboard → Inference (+ optional Preprocess/Viz) → pick trained model → Tapis infer job → JSON results (+ viz if preprocess present).
+
+**Code:** `pipeline.$pipeid.inference.*` → `/api/pipeline/.../inf/submit`.
+
+### Preprocess
+
+Images + shapefile + drone CSV → geo-tied crops on HPC.
+
+**Code:** `preprocessing.data-col` → `/setpre`.
+
+### Object detection (pipeline)
+
+Patra model + classes → detections JSON on Tapis FS.
+
+**Code:** `object_detector.configure` → configure/submit/status/download APIs → `steps.ObjectDetector`.
+
+### Classifier
+
+OD boxes + cropped reference patches → class labels.
+
+**Code:** `classifier.*` + `Parth_contribution/dinov3_classifier.*` / `owlv2_classifier.*`.
+
+### Shapefile / heatmap
+
+Detection or residue JSON → grid polygons / maps.
+
+**Code:** `shapefile.*` + heatmap APIs + `Parth_contribution/Custom-shapefile.*`.
+
+---
+
+## 10. Deploy / local run (from README)
+
+1. Clone Tapis UI at pinned commit; apply `tapis.patch`
+2. From `client/`: `npm install`; replace Tapis `downloadStream.js` with root `downloadStream.js`
+3. Conda env from `harvest.yml` for Flask
+4. Docker: `Dockerfile` / `dev.Dockerfile` → `entrypoint.sh` starts Remix + Flask
+
+Env hint (`client/.env`):
+
+```
+VITE_SERVERLESS_DEPLOYMENT = "false"
+VITE_TAPIS_BASE_URL = "https://icicleai.tapis.io"
+```
+
+DB credentials come from env vars expected by `db.py` (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`) — not shipped in this pack.
+
+---
+
+## 11. Interview talking points (nuances)
+
+1. **Orchestrator, not trainer** — Harvest submits Tapis jobs; GPUs run Apptainer apps defined elsewhere (see `Parth_contribution/`).
+2. **Two eras coexist** — Remix React is primary UI; Flask still has Jinja `templates/` and legacy `app.py`.
+3. **Two pipeline models** — DB-backed pipelines (`db.py` + `flask_server.py`) vs older in-memory `PipelineManager`.
+4. **Auth is Tapis JWT end-to-end** — browser cookies → Flask header → Tapis Jobs/Files/Vault.
+5. **Control plane vs data plane** — Postgres for config/status; Tapis FS for imagery/models/results.
+6. **Patra** supplies discoverable foundation models for OD/classifier UIs.
+7. **HF gated models** need vault-stored tokens injected into job env at submit time.
+8. **Hardcoded Flask base URL** in `utils.tsx` is an intentional deploy-time rewrite pattern.
+
+---
+
+## 12. Suggested reading order (for an AI or interviewer)
+
+1. This file (`PROJECT_DATA_FLOW.md`)
+2. `publicReadme.md` — product UX / tutorials
+3. `Object-detection-readme.md` — few-shot OD depth
+4. `client/package.json` + `harvest.yml` — exact deps
+5. `client/app/utils/utils.tsx` — API/auth contract
+6. `client/app/routes/dashboard.tsx` + `NewPipeline/`
+7. `server/flask_server.py` — route surface
+8. `server/db.py` — persistence / state machine
+9. `server/steps.py` — how HPC jobs are built
+10. `Parth_contribution/*.py` — what runs on the GPU node
+11. `TESTING_GUIDE.md` + `server/tests/` — how behavior is verified
+
+---
+
+## 13. What this `Harvet/` pack includes vs excludes
+
+**Included:** docs, Docker/conda, client package + routes + key components + utils/context, full Flask core modules, job_scripts Python, tests, Apptainer defs/scripts.
+
+**Excluded (on purpose):** `node_modules/`, build outputs, `__pycache__`, logs, `.git/`, large `.sif` binaries, demo images, Storybook stories, secrets/token files.
+
+Zip this folder and upload — an AI model can reconstruct product behavior, tech choices, and request flow from these files plus this document.
+
+
+######## PRODUCT TUTORIAL (publicReadme) ########
+
+
+
+# Harvest
+
+  
+
+Harvest is a tool designed to allow multiple types of stake holders in the digital agriculture space further their own unique goals from research to increases of the bottom line. Harvest allows for the creation of pipelines where users can preprocess their data, train models on HPC resources, infer on models to get insights on farm fields, and some visualizations to give an at a glance understand of what is happening on the field.
+
+  
+
+- Digital-Agriculture
+
+  
+
+# Tutorial
+
+  
+
+- The prerequisites to use Harvest are an Internet browser and contacting us at icicle_harvest@osu.edu for a trial account.  
+
+- The two main use cases for Harvest are:
+
+	- Train a model with or with out preprocessing
+
+	- Infer on a dataset with a model with or without preprocessing and visualization of the results
+
+- To start using Harvest upload the images that you wish to use Harvest on and then log into https://icicleai.tapis.io/#/ and click on Harvest on the sidebar.
+ ![Alt text for image](https://icicle.osu.edu/media/image/2025-12-11/image.png)
+
+----------------------------------------------------------------------------------------------------------------------------		
+
+- **Training Use Case**
+
+	- On the dashboard page select Training and preprocessing if desired.  **PLEASE NOTE DATA FOR TRAINING JOBS MUST BE IN SCRATCH**
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/taptrain.png)
+
+	- Fill in the requested information all required fields will be blank and any field with a default value can be left alone or altered to have a desired effect.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/taptrainmodelsel.png)
+
+		- **Traning System and Data location**:  are where the data is located on hpc resource.  If the user hits browse a file explorer like tool will pop up for them to locate files or they can type in the path.  Please note that the User must authenticate with the tapis systems or else the files will not show
+	  -   **Learning Rate**: Adjust the rate at which the model weights are updated during training. This controls the step size in the gradient descent process.
+    
+	     -   **Batch Size**: Set the number of training examples utilized in one iteration. A smaller batch size can lead to a more refined training process but will take longer.
+    
+		-   **Number of Training Epochs**: Define the number of complete passes through the entire training dataset. More epochs can improve model accuracy but may lead to overfitting.
+    
+		-   **Number of GPUs Used**: Specify how many GPUs will be utilized during training. This setting is critical for optimizing training speed and resource allocation.
+    
+		-   **Number of Labeled Images Per Class**: Particularly relevant for semi-supervised learning, this parameter determines how many labeled images are needed to train the model for each class.
+    
+		-   **Training Algorithm**: Choose between different learning paradigms, such as Supervised Learning(requiring fully labeled data) or Semi-Supervised Learning (which combines a small amount of labeled data with a large amount of unlabeled data).
+        - **Base Deep Learning Model**: Select the underlying model architecture. We provide Transformer-based models and CNNs such as variants of ResNet
+	 
+	- Depending on if the user opts to upload a labeled images json file or not the next step will be to use the labeler to label the a subset of images in order for the training to start
+
+	- If a labeled images json is provided training will automatically start
+
+	- format for labeled image json is as follows {"class1":[images...],"class2":[images...],...}
+	- The labeler will first ask the user for their desired class labels type the desired labels one by one pressing the enter key in between examples of classes maybe "soil", "weed", "soybean", etc then hit the next button
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/tapsellabels.png)
+
+
+	- A screen with images will appear and you will then need to drag and drop images into the box that you think exemplify the class label you have selected. For example if you have soil selected in the drop down you would drag images into the box that are soil. Once you have selected the required amount of images for each class you can hit the next button and the training will begin	![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/taplabeling.png)
+
+
+	- After this you will be sent to an overview page while you wait for the training to take place please note this training could take a long time depending on queues and required compute time.
+![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/tapoverview.png)
+	- Once the training is done you will see that the model is downloadable from the overview page. This model will also show up as usable for inference when you start a inference job now that you have trained it
+
+----------------------------------------------------------------------------------------------------------------------------
+
+- **Inference Use Case**
+
+	- On the Dashboard page select Inference and Preprocessing/Visualization if desired(Please note preprocessing is required for the visualization) 
+![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/tapinfer.png)
+
+	- Fill in requested information about your inference job. Please note for right now the only models available to users to infer on are models they trained themselves through the training process in Harvest.
+	  - **Traning System and Data location**:  are where the data is located on hpc resource.  If the user hits browse a file explorer like tool will pop up for them to locate files or they can type in the path.  Please note that the User must authenticate with the tapis systems or else the files will not show
+	  - **Inference Model Name**:  The name of the model created in the training step that you would like to use to infer upon
+	  -  **Quantization and Inference Backend**:  These do not need to be changed normally and only change how the inference is done these can lead to lower accuracies if changed no reason.
+![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/tapinfmodelsel.png)
+	- After this is done you will be taken to an overview page while waiting for the inference job to complete. Please note this may take a while due to queues and required computation time.
+
+	- Once the Inference step is done a json with the results will be available for download. If the user selected visualization they will also be able to proceed to the visualization.
+![Alt text for image](https://icicle.osu.edu/media/image/2025-04-29/tapoverview.png)
+
+----------------------------------------------------------------------------------------------------------------------------
+
+- **Preprocessing**
+
+	- It requires 3 inputs.
+
+	- Image directory you wish to preprocess
+
+	- Shape file of the plots you want to tie the images too (should be a directory)
+
+	- csv file that contains drone data about pitch yaw roll along with gps coordinates that the images were taken at
+	 ![Alt text for image](https://icicle.osu.edu/media/image/2025-04-30/tappreprocess.png)
+
+----------------------------------------------------------------------------------------------------------------------------
+
+- **Crop Images (Data preprocessing)** :
+
+	- On the dashboard page, select "Crop Images".  **PLEASE NOTE DATA FOR TRAINING JOBS MUST BE IN SCRATCH**
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-07-25/screenshot-2025-07-25-1.34.55-pm.png)
+
+	- Fill in all the requested information. All fields are required, and the job will not proceed if any are left blank.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-07-25/screenshot-2025-07-25-1.35.27-pm.png)
+		- Training system : Select a training system (e.g., pitxer-tapis or expanse).
+		- Source Image Directory : Define the directory containing the images to be cropped. Ensure there are a few sample images in the root directory.
+			- After entering this information, click the "Load Images" button. This will load sample images into the bottom panel.
+			![Alt text for image](https://icicle.osu.edu/media/image/2025-07-25/screenshot-2025-07-25-1.36.00-pm.png)
+			- Click on one of the loaded images to open a modal with cropping functionality.
+			![Alt text for image](https://icicle.osu.edu/media/image/2025-07-25/screenshot-2025-07-25-1.36.47-pm.png)
+			- Crop the image as desired, then click "Close."
+		- Destination Image Directory : Define the directory where the cropped images will be uploaded.
+
+	- Click the "Submit" button. 
+
+----------------------------------------------------------------------------------------------------------------------------
+
+- **Extract frames from ARA-Harvest video stream (Data movement)** :
+
+	- On the dashboard page, select "Extract Frames".
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-08-15/screenshot-2025-08-15-11.18.34-am.png)
+
+	- Fill in all the requested information. All fields are required, and the job will not proceed if any are left blank.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-08-15/screenshot-2025-08-15-11.23.37-am.png)
+		- Training system : Select a training system (e.g., pitxer-tapis or expanse).
+		- Destination Image Directory : Specify the directory where the extracted frames will be saved.
+
+	- Click the "Submit" button. 	
+
+----------------------------------------------------------------------------------------------------------------------------
+
+
+- **Visualization**
+
+	- Requires that you run a Preprocessing step and a Inference step in the same pipeline.
+![Alt text for image](https://icicle.osu.edu/media/image/2025-04-30/tapvis.png)
+
+----------------------------------------------------------------------------------------------------------------------------
+
+- **Object Detector:**
+
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-21/od_dash.png)
+
+	- Fill in all the requested information. All fields are required, and the job will not proceed if any are left blank.
+	![Alt text for image](https://icicle.osu.edu/media/image/2026-04-17/od__1.png)
+
+		- **Filesystem System**: Select a training system (e.g., expanse-tapis or pitzer-tapis).
+		- **Select Model (Patra model card)**: Choose which detection backend to run (for example OWLv2, Grounding DINO, YOLOE, or SAM3). Each card shows model details; some models are **gated** on Hugging Face. If you pick a gated model, the UI will prompt you to provide or confirm a **Hugging Face access token** so the batch job can download weights; that token is stored securely for your account (vault) and is passed to the compute job only when needed.
+		
+		- **Input Path**: Define the directory containing the images to be analyzed. If the user hits browse, a file explorer–like tool will pop up so they can locate files, or they can type in the path. The user must authenticate with the Tapis systems or the files will not show.
+		- **Object Classes**: Configure one or more classes to detect. For each class, provide:
+			- **Class Name**: A descriptive name for the class (e.g., "plant", "weed", "crop").
+			- **Search Terms**: Comma-separated terms that describe the objects you want to detect. These terms help the model ground detection to your concepts (behavior can vary slightly by model, but the same class/term configuration is used across backends).
+		- **Confidence Threshold**: Set the minimum confidence score for detections (range: 0.01–1.0). Detections below this threshold are filtered out.
+
+	- Click the **Submit Detection Job** button. This redirects to the progress page where you can monitor job status in real time.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-19/od_2.png)
+	
+
+	- Once the object detection job is complete, you will be redirected to the results page. Here you can:
+		- Download the JSON results file containing all detected objects with bounding boxes, classes, and confidence scores.
+		- View the output directory path where images are organized by detected class.
+		- Access class-specific folders containing images where objects of that class were detected.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-19/od_3.png)
+
+	- The output includes:
+		- A JSON file with detection results including bounding box coordinates, class labels, and confidence scores.
+		- Class-specific folders in the output directory, each containing images where objects of that class were detected.
+		- Images may appear in multiple class folders if they contain objects from different classes.
+
+	
+----------------------------------------------------------------------------------------------------------------------------
+
+- **Classifier:**
+
+	- The classifier module works in two steps:
+    ![Alt text for image](https://icicle.osu.edu/media/image/2026-04-17/oc__1.png)
+
+	- **Step 1: Setup**
+
+		- Fill in the initial configuration:
+			- **Filesystem System**: Select a training system (e.g., expanse-tapis or pitzer-tapis).
+			- **Select Model (Patra model card)**: Choose the classification backbone (for example DINOv3). Gated models require a **Hugging Face access token** via the same secure flow as object detection when applicable.
+			
+			- **Input JSON Path (Object Detector Output)**: Path to the JSON file from the object detector containing bounding boxes of detected objects.
+			- **Input Images Directory**: Path to the directory containing the source images that were analyzed by the object detector.
+			- **Number of Classes**: Specify how many different classes you want to classify (1–20).
+			- For each class, provide:
+				- **Class Name**: A descriptive name for the class (e.g., "healthy_plant", "diseased_plant", "weed").
+				- **Source Image Path**: Path to a reference image containing an example of this class.
+		- Paths, class count, and model selection are validated before you can continue. Your **model choice** is saved with the pipeline configuration so it persists into later steps.
+		- Click **Next: Crop Reference Patches** to proceed to the cropping step.
+
+	- **Step 2: Crop Reference Patches**
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-19/cl_2.png)
+		- For each class you defined, you will see the reference image you provided.
+		- Click each image to open a cropping modal.
+		- Crop the region of interest that best represents the class. This patch is used as a template for classification.
+		- Navigate between classes with **Previous** and **Next**.
+		- When you submit from this step, the client sends configuration in a way that **preserves** your saved model selection and paths (so the job matches what you set up in Step 1).
+		- Once all classes have cropped patches, click **Submit Classification Job**.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-19/cl_3.png)
+
+	- After submission, you will be redirected to the progress page to monitor job status in real time. 
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-19/cl_4.png)
+	
+
+	- Once the classification job is complete, you will be redirected to the results page. Here you can:
+		- Download the JSON results file with class labels and confidence scores for each detected object.
+		- View the base output directory path where classified images are stored.
+		- Access class-specific folders for images classified into each class.
+		- View detailed results including original image names, detected classes, and confidence scores.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-19/cl_5.png)
+
+	- The output includes:
+		- A JSON file with classification results for each object from the input JSON.
+		- Class-specific folders in the output directory.
+		- If an image contains objects in multiple classes, it may be copied to each relevant class folder.
+
+----------------------------------------------------------------------------------------------------------------------------
+
+- **Shapefile Generation:**
+
+	- On the dashboard, enable **Shapefile Generation** when you create a pipeline. **PLEASE NOTE DATA FOR TRAINING JOBS MUST BE IN SCRATCH**
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-08-13/selected_dash.png)
+
+	- The shapefile step supports **two workflows** from one form: classic **detection-based** heatmaps (weed / object counts from detector or classifier JSON plus imagery), and **residue** heatmaps (coverage or residue metrics already summarized in a dedicated residue JSON). Use the **mode switch** at the top of the page—**Detection** or **Residue**—to pick which pipeline you are running. Switching modes updates labels, required fields, and downstream behavior (spray logic vs residue classes).
+	- <PUT IMAGE HERE> *(Screenshot of the Detection | Residue segmented control and form.)*
+
+	
+
+	---
+
+	### Detection mode (default)
+
+	Use this when your JSON comes from the **Object Detector** or **Classifier** and you need to align detections with **GPS from images** in a directory.
+	![Alt text for image](https://icicle.osu.edu/media/image/2026-04-17/sh__1a.png)
+	- **Filesystem System**: Select the Tapis system (e.g., expanse-tapis). Browse paths only work after you authenticate to Tapis.
+	- **Result JSON file**: JSON describing detections (image name, label, bounding boxes, etc.), in the format expected for georeferencing. Same general expectations as before: array of detection records tied to images with location metadata when you use camera calibration.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-21/json_ss.png)
+	- **Images directory**: Required in Detection mode—the folder of source images whose names match the JSON and whose EXIF/GPS ties detections to the field.
+	- **Grid Configuration**: **Grid Width** and **Grid Height** in feet define each polygon cell (defaults such as 30 ft are typical).
+	- **Spray Level Configuration** (Detection only):
+		- **Binary Mode** (default): each grid cell is spray **Yes** if it contains any detection for the chosen label, else **No**.
+		- **Custom Spray Levels**: named levels with numeric thresholds on **detection counts** per cell. Names must be **unique**; thresholds must be **numeric** and **strictly increasing**. Add/remove levels as needed (at least one level remains).
+	- **Camera Calibration** (optional, Detection only): when enabled, supply field of view (feet), optional GPS offsets (feet), and image width/height in pixels. Values must be positive numbers; grid/image integer fields must be whole numbers **> 0** where the form requires them.
+
+	---
+
+	### Residue mode
+
+	![Alt text for image](https://icicle.osu.edu/media/image/2026-04-17/sh__1b.png)
+	Use this when your input is a **residue-oriented JSON** (for example outputs that encode residue coverage or decision fields per record rather than the same detection+image workflow). In **Residue** mode the UI **does not** ask for an images directory, **custom spray levels**, or **camera calibration**—those options are tied to detection-based counting and are cleared when you switch to Residue so the form stays consistent with the job type.
+
+	- **Residue JSON file**: Browse to the residue result JSON (same file-picker pattern as detection; label in the UI reads **Residue JSON file** in this mode).
+	- **Grid Configuration**: still required—grid width and height in feet define how the field is tessellated for aggregation and visualization.
+	- The backend records `generatorMode: residue` so the **heatmap and legend** use residue-style decisions (e.g., ordered categories such as **No_Data**, **Very_Low**, **Low**, **Medium**, **High**, **Very_High**) instead of binary/custom spray tiers from detection counts.
+
+	---
+
+	- After configuration, click **Start Generation**. You are taken to the **status** page, then automatically to **visualization** when the job finishes.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-08-12/3_status.png)
+
+	- **Visualization**:
+		- Lists JSON rows that have no matching image when the workflow needs image lookup (primarily relevant to **Detection** mode with an images directory).
+		- Label dropdown and per-label shapefiles behave as before; **map coloring** follows **binary / custom spray** rules in Detection mode, and **residue level** coloring in Residue mode.
+	![Alt text for image](https://icicle.osu.edu/media/image/2025-11-19/sh_4.png)
+
+	- **Show Heatmap** loads polygons on the map. Use **+** / **–** to zoom.
+	- **Spot Spraying Shapefile** and **Farm Area Shapefile** download the ZIPs for machinery use where applicable to your workflow.
+	- ![Alt text for image](https://icicle.osu.edu/media/image/2026-02-19/shapefile_vis.png)
+
+### Object Detection Pipeline
+
+For detailed instructions on the Object Detection Pipeline, please refer to [Object-detection-readme.md](./Object-detection-readme.md).
+
+Demo Link - You can access the demo of Harvest at the following link: [Demo](https://www.youtube.com/watch?v=RlM7ZrZvJqM)
+
+
+
+# License
+
+[![License](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
+
+  
+  
+
+## Acknowledgements
+
+  
+
+*National Science Foundation (NSF) funded AI institute for Intelligent Cyberinfrastructure with Computational Learning in the Environment (ICICLE) (OAC 2112606)*
+
+
+######## OBJECT DETECTION PIPELINE ########
+
+# Object Detection Pipeline
+
+A 7-step HPC-backed pipeline for few-shot object detection using class supports, SAM3-assisted annotation, and Tapis job execution.
+
+---
+
+## Home Page
+
+![Home Page](./doc/images/home_page.png)
+
+Create a new pipeline or search for an existing one:
+
+- Enter a pipeline name
+- Select jobs applicable for the pipeline
+- Enter a Slurm account to be charged
+- Click **Create New Job**
+
+To resume existing work, search, filter, and re-order pipelines then click **Goto**.
+
+![Create or Select Job](./doc/images/create-select-job.png)
+
+---
+
+## Pipeline Navigation Bar
+
+A persistent **StepperStatusBar** appears at the top of every pipeline step, showing progress through all seven stages. Each step chip is clickable for direct navigation.
+
+![Stepper Status Bar](./doc/images/status_bar/status_bar.png)
+
+![Stepper Status Bar options](./doc/images/status_bar/status_bar_options.png) 
+
+Right-clicking a step chip exposes two actions:
+- **Get Status** — polls the Tapis job status and shows status, condition, and last message in a modal
+![Stepper Status Bar - get status](./doc/images/status_bar/status_bar_get_status.png)
+- **Get Tapis Logs** — fetches and displays `tapisjob.out` from the HPC run, with a clipboard copy button
+![Stepper Status Bar - get applications logs](./doc/images/status_bar/status_bar_application_logs.png)
+Step icons animate while a job is `IN_PROGRESS` and show check/cross icons on `COMPLETED`/`FAILED`.
+
+---
+
+## Step 1 — Image Annotator
+
+**Route:** `/object-detection/image-annotator/:id`
+
+![Annotator Interface](./doc/images/annotator/Annotator-initial.png)
+
+The annotator is the primary tool for creating and managing ground-truth bounding boxes.
+
+### File Explorer
+
+![File Explorer](./doc/images/annotator/File-explorer.png)
+
+- Select a compute system (Pitzer, Expanse, Ascend, Cardinal)
+- Browse the remote filesystem or enter a file path directly
+- Click **Get Images** to load thumbnails
+- Click any image to open it in the canvas
+- Select any image from the panel to display it in the canvas with its associated bounding boxes.
+
+### Drawing Annotations
+
+![Annotation Options](./doc/images/annotator/annotator.png)
+
+Draw bounding boxes manually by clicking and dragging on the canvas, then assign a label.
+
+### SAM3 Segmentation-Assisted Annotation
+
+SAM3 offers two assisted annotation modes:
+
+- **Single Click** — enter a label and click **Enter**, then click on an object (animal, plant, etc.) to auto-generate a bounding box.
+![SAM3 single click](./doc/images/annotator/SAM3-single-click.png)
+- **Text Prompt** — enter one or more comma-separated labels and press **Enter** to trigger prediction across the full image
+![SAM3 single click](./doc/images/annotator/SAM3-text-prompt.png)
+
+Both modes support **SAHI (Slicing Aided Hyper Inference)**: enable the SAHI toggle and set a `Patch Size` to run tiled inference on large images, significantly improving detection of small objects.
+
+### Annotation Management
+
+The right-side **Annotation Details** panel provides:
+
+- **Multi-select** — select multiple bounding boxes simultaneously for bulk operations
+- **Bulk label edit** — change the label on all selected annotations at once via a dialog
+- **Flag system** — assign flags (e.g., *Needs Review*) to individual annotations; custom flag types can be added at runtime
+- **Filtering panel** — filter visible annotations by confidence score (slider), active label, or flag type
+- **NMS (Non-Maximum Suppression)** — remove duplicate overlapping boxes with a configurable IoU threshold
+
+### Import, Save and Dwonload Annotations
+
+![Import Annotations](./doc/images/annotator/import_annotations.png)
+
+Import annotations from:
+- A local file (browse)
+- A remote Tapis filesystem path
+
+![Save Annotations](./doc/images/annotator/save_annotations.png)
+
+Export annotations to:
+- A local file download
+- A remote Tapis filesystem path (specify system and path in the Save modal)
+
+![Download Annotations](./doc/images/annotator/download_annotations.png)
+
+Both import and export support two file formats selectable via the **Format Switch**:
+- **COCO JSON** — standard COCO bounding box format
+- **Default JSON** — pipeline-native format
+
+---
+
+## Step 2 — Generate Class Supports
+
+**Route:** `/object-detection/build-class-supports/:id`
+
+![Generate Class Supports](./doc/images/class_supports/generate_class_support_heading.png)
+![Generate Class Supports](./doc/images/class_supports/generate_class_support.png)
+
+Class supports are embedding representations of each annotated object class, used as references during detection.
+
+Configuration options:
+
+| Field | Description |
+|---|---|
+| Job Name | Custom name for the Tapis HPC job |
+| Proposer Models | One or more models from the Patra catalog (e.g., SAM3, OWLv2) |
+| Embedder Models | One or more embedding models (e.g., OWLv2, DINOv3, BioClip) |
+| Method | `Image`, `Text`, or `RPN` |
+| Crop / Patch Sizes | Single integer or a list (e.g., `[2048, 1024, 512]`) to generate supports at multiple scales |
+| Slurm Account | HPC account to charge |
+
+### Patra Model Registry
+
+Models are browsed from the live ICICLE AI Patra model catalog. Multi-select is supported. Clicking the info icon opens the full model card.
+
+**Gated models:** If a selected model requires a Hugging Face token, the selector prompts for the token, stores it securely in Tapis Vault, and automatically injects it as `HF_TOKEN` into the job.
+
+Click **Submit** to queue the job. The page displays the status of the most recently submitted job.
+
+---
+
+## Step 3 — Optimize Patch Size
+
+**Route:** `/object-detection/optimize-patch-size/:id`
+
+![Optimize Class Supports](./doc/images/class_supports/optimize_patch_size.png)
+
+Visually compare ground-truth annotations vs. model predictions for each patch size submitted in Step 2.
+
+- Use the **File Explorer** drawer to navigate the image directory and select images to review
+- Click a result file on the right panel to load the predictions for that patch/crop size
+
+### IoU Graph
+
+![IoU Graph](./doc/images/class_supports/optimize_patch_size_graph.png)
+
+A multi-series line chart plots IoU scores against patch size for all submitted crop sizes simultaneously, making it easy to identify the optimal scale.
+
+Select the best patch size and proceed to the next step.
+
+---
+
+## Step 4 — Configure Detection Job
+
+**Route:** `/object-detection/configure-detection-job/:id`
+
+![Configure Query Image](./doc/images/proposals/configure_detection_job.png)
+![Configure Query Image](./doc/images/proposals/configure_detection_job_2.png)
+
+Defines the query images to run detection on and the models/parameters to use.
+
+| Field | Description |
+|---|---|
+| Configuration Name | Name for this configuration snapshot |
+| Query File Path | Path to a single image file or a directory |
+| Proposer Models | Models used to generate object proposals |
+| Embedder Models | Models used for similarity embedding |
+| SAHI | Enable tiled inference; set Tile Size (px) and Overlap Ratio |
+| Batch Size | Number of images per inference batch |
+| Objectness Threshold | Minimum proposal score to keep |
+| Similarity Threshold | Minimum class similarity score to keep |
+| NMS IoU Threshold | IoU threshold for suppressing duplicate proposals |
+
+### Configuration History
+
+All previously saved configurations for this pipeline are listed in a right-side panel as cards showing models, thresholds, and SAHI settings. Clicking a card loads it into the form. Use **New Configuration** to start fresh without deleting existing ones.
+
+Click **Submit** to queue the detection job on Tapis.
+
+---
+
+## Step 5 — Visualize Proposals (Optimize Objectness Threshold)
+
+**Route:** `/object-detection/detection/:id`
+
+![Optimize Objectness Threshold](./doc/images/proposals/visualize_proposals.png)
+
+Review raw object proposals before classification to find the optimal objectness threshold.
+
+- The right panel lists all generated proposal files from `outputDir/proposals/generated_boxes/`, each labeled with its proposer and embedder model names
+- Select a file to load proposals for the current image
+- Use the **File Explorer** drawer to navigate and select images (when the query path is a directory)
+- Drag the objectness threshold slider to filter boxes in real time. Boxes below the threshold are hidden.
+
+### Objectness Score Graph
+
+![Objectness Score Graph](./doc/images/proposals/visualize_proposals_graph.png)
+
+Toggle the graph view in the canvas toolbar to see a descending line chart of objectness scores vs. annotation index, helping identify a natural cutoff point.
+
+Once the optimal threshold is found, click **Save** to store the objectness threshold and the corresponding tensor file path for use in classification.
+
+---
+
+## Step 6 — Configure Classification Job
+
+**Route:** `/object-detection/configure-classification/:id`
+
+![Configure classificaton job](./doc/images/classification/configure_classification_job.png)
+
+This step maps proposal tensors to class support tensors and submits the classification job.
+
+| Field | Description |
+|---|---|
+| Job Name | Custom name for the Tapis classification job |
+| Proposal → Class Support Mappings | One or more pairs linking a proposal `.npz` tensor to a class support `.npz` tensor |
+| Similarity Threshold | Minimum similarity score for a detection to be kept |
+| Objectness Threshold | Pre-populated from the previous step; editable |
+
+Use **Add Mapping** to create additional proposal↔class-support pairs (e.g., for multi-model or multi-class runs). Each mapping row can be removed individually.
+
+Available tensor files are loaded dynamically from the Tapis output directories. The current query configuration card is shown for reference.
+
+Click **Submit** to queue the classification job.
+
+---
+
+## Step 7 — Object Classification (Results)
+
+**Route:** `/object-detection/classification/:id`
+
+![classification Results](./doc/images/classification/visualize_classifications.png)
+
+View the final detection and classification results.
+
+- The right panel lists all result files from `outputDir/detections/`, each labeled with its similarity threshold
+- Select a result file to overlay labeled bounding boxes on the selected image
+- Use the **File Explorer** drawer to navigate images when the query path is a directory
+- The active query configuration card is shown at the top of the panel
+
+### Similarity Threshold Slider
+
+Drag the slider to filter displayed boxes by similarity score in real time.
+
+### Download Results
+
+Click the **Download** icon to export results as:
+- **COCO JSON** — standard format for downstream tools
+- **Default JSON** — pipeline-native format
+
+Results can be saved locally or written directly to a remote Tapis filesystem path.
+
+---
+
+## Infrastructure & Integrations
+
+### Tapis HPC Jobs
+
+All compute-intensive steps (class support generation, proposal generation, classification) are submitted as Tapis v3 jobs to HPC clusters (Pitzer, Expanse, Ascend, Cardinal). Job status is polled in real time and surfaced via the pipeline status bar.
+
+### Tapis Vault
+
+Sensitive credentials (e.g., Hugging Face API tokens for gated models) are stored securely in Tapis Vault per user and automatically injected into job submissions as environment variables.
+
+### Patra Model Registry
+
+Models for proposer and embedder roles are selected from the live ICICLE AI Patra model catalog. Full model cards are accessible in-app.
+
+### SAM3 Inference Service
+
+SAM3 segmentation runs against a configurable external inference service URL. Both single-click and text-prompt modes are supported, with optional SAHI tiling for large images.
+
+
+######## API ROUTES ########
+
+# Flask API route map (extracted from flask_server.py)
+Method defaults to GET if not listed.
+
+- `/tapisui-entry` — [GET]
+- `/login` — [GET]
+- `/oauth2/callback` — [GET]
+- `/model_upload/<digid>` — [GET]
+- `/squeue/<digid>` — [GET]
+- `/download_model/<digid>` — [GET]
+- `/send_file/<digid>/<pic>/<token>` — [GET]
+- `/get_img/<digid>/<system>` — [GET]
+- `/save_file/<systemId>/<path>` — [POST]
+- `/get_file/<digid>/<system>` — [GET]
+- `/get_files/<digid>/<system>` — [GET]
+- `/pipelines` — [GET]
+- `/newpipe/<ids>` — [GET, POST]
+- `/workflows/<int:wid>/publish-request` — [POST]
+- `/workflows/publish-requests/pending` — [GET]
+- `/workflows/publish-requests/<int:request_id>/resolve` — [POST]
+- `/workflows` — [GET]
+- `/workflows/shared` — [GET]
+- `/workflows/<int:wid>` — [GET]
+- `/workflows` — [POST]
+- `/workflows/<int:wid>` — [PUT]
+- `/workflows/<int:wid>` — [DELETE]
+- `/workflows/<int:wid>/execute` — [POST]
+- `/getpipe/<id>` — [GET, POST]
+- `/getpipesteps/<id>` — [GET, POST]
+- `/getpipe/<id>/trainstat` — [GET, POST]
+- `/getpre/<id>` — [GET, POST]
+- `/updatejobs/<id>/<step>` — [GET, POST]
+- `/getvi/<id>` — [GET, POST]
+- `/setvis/<ids>` — [GET, POST]
+- `/setpre/<ids>` — [GET, POST]
+- `/img-crop/<ids>` — [POST]
+- `/extract-frames/<ids>` — [POST]
+- `/save-file/<system>` — [POST]
+- `/setwatch/<ids>` — [GET, POST]
+- `/get_job_status/<job_id>` — [GET]
+- `/download_job_logs/<job_id>` — [GET]
+- `/start_watch_task` — [POST]
+- `/enable_digag_mode` — [GET, POST]
+- `/settrain/<ids>` — [GET, POST]
+- `/label/<ids>` — [GET, POST]
+- `/getimgs/<digid>` — [GET, POST]
+- `/get_imgs_batch/<digid>/<system>` — [POST]
+- `/get-imgs-in-dir/<digid>/<system>` — [GET, POST]
+- `/geojson/<id>/<token>` — [GET]
+- `/getvis/<ids>/<token>` — [GET]
+- `/tiles/<ids>/<token>/<z>/<x>/<y>` — [GET]
+- `/api/pipeline/<pipeId>/inf/ds_dir` — [GET]
+- `/api/pipeline/<pipeId>/inf/models_avl` — [GET]
+- `/api/pipeline/<pipeId>/inf/upload_model` — [POST]
+- `/api/pipeline/<pipeId>/inf/submit` — [POST]
+- `/api/pipeline/<pipeId>/vis/gallery/<page>` — [GET]
+- `/api/pipeline/<pipeId>/vis/gallery/total` — [GET]
+- `/api/<pipeId>/img/<path:imgURL>` — [GET]
+- `/api/standalone/<jobId>/heatmap/missing` — [GET]
+- `/api/standalone/<jobId>/heatmap/labels` — [GET]
+- `/api/standalone/<jobId>/heatmap/geojson/<label>` — [GET]
+- `/api/standalone/<jobId>/heatmap/download/<label>` — [GET]
+- `/api/standalone/<jobId>/heatmap/download-farm/<label>` — [GET]
+- `/api/standalone/<pipeId>/heatmap/config` — [GET]
+- `/api/pipeline/<pipeId>/shapefile/generate` — [GET, POST]
+- `/api/pipeline/<pipeId>/heatmap/status` — [GET]
+- `/api/pipeline/<pipeId>/heatmap/submit` — [POST]
+- `/get_object_detection_pipeline/<id>` — [GET]
+- `/get-object-detection-pipeline/<pipeId>` — [GET]
+- `/generate_class_supports/<ids>` — [POST]
+- `/object-detection/<pipeid>/<id>` — [POST]
+- `/object-classification/<pipeid>/<od_id>` — [POST]
+- `/update_class_support_tensor_file_path/<ids>` — [POST]
+- `/get_all_query_image_configurations/<pipeId>` — [GET]
+- `/update_current_query_image_configuration/<pipeId>/<configId>` — [POST]
+- `/update_object_detection_entry/<pipeId>` — [POST]
+- `/cancel-job/<pipeId>` — [GET]
+- `/api/pipeline/<pipeId>/object_detector/configure` — [GET, POST]
+- `/api/pipeline/<pipeId>/object_detector/status` — [GET]
+- `/api/pipeline/<pipeId>/object_detector/submit` — [POST]
+- `/api/pipeline/<pipeId>/object_detector/download` — [GET]
+- `/api/pipeline/<pipeId>/steps` — [GET]
+- `/api/pipeline/<pipeId>/object_detector/paths` — [GET]
+- `/api/pipeline/<pipeId>/classifier/configure` — [GET, POST]
+- `/api/pipeline/<pipeId>/classifier/status` — [GET]
+- `/api/pipeline/<pipeId>/classifier/submit` — [POST]
+- `/api/pipeline/<pipeId>/classifier/download` — [GET]
+- `/api/pipeline/<pipeId>/classifier/paths` — [GET]
+- `/patra/list` — [GET]
+- `/patra/download_mc/<mc_id>` — [GET]
+- `/api/vault/secret/<secret_name>` — [POST]
+- `/api/vault/secret/<secret_name>` — [GET]
+- `/api/vault/secret/<secret_name>` — [DELETE]
+
+
+######## TESTING GUIDE ########
+
+# Testing Guide for Harvest UI
+
+## Overview
+
+This document provides comprehensive information about the Harvest UI test suite, including how to run tests, test architecture, and best practices for contributing.
+
+## Table of Contents
+
+- [Quick Start](#quick-start)
+- [Test Architecture](#test-architecture)
+- [Running Tests](#running-tests)
+- [Test Categories](#test-categories)
+- [Writing New Tests](#writing-new-tests)
+- [Debugging Tests](#debugging-tests)
+- [Continuous Integration](#continuous-integration)
+- [Troubleshooting](#troubleshooting)
+
+## Quick Start
+
+### Prerequisites
+
+```bash
+# 1. Setup environment files (first time only)
+./setup-local-dev.sh
+
+# 2. Activate conda environment (required for backend tests)
+conda activate harvestdb
+
+# 3. Install test dependencies (backend)
+pip install -r server/requirements-test.txt
+
+# 4. Install frontend dependencies
+cd client && npm install
+```
+
+### Run All Tests
+
+```bash
+# From project root
+./run-tests.sh
+```
+
+### Run Specific Test Categories
+
+```bash
+# Backend unit tests only
+cd server && python -m pytest tests/test_db_functions.py tests/test_flask_endpoints.py -v
+
+# Frontend tests only
+cd client && npm test
+
+# Property-based tests (edge case generation)
+cd server && python -m pytest tests/test_property_based.py -v
+
+# Performance tests (requires --run-performance flag)
+cd server && python -m pytest tests/test_performance.py --run-performance -v
+```
+
+## Test Architecture
+
+### Backend Tests (Python)
+
+**Location**: `server/tests/`
+
+**Test Files**:
+- `conftest.py` - Global test configuration and fixtures
+- `test_db_functions.py` - Unit tests for database CRUD operations
+- `test_flask_endpoints.py` - Integration tests for Flask API endpoints
+- `test_property_based.py` - Property-based tests using Hypothesis
+- `test_performance.py` - Performance and scalability tests
+- `test_integration.py` - End-to-end integration tests
+
+**Key Architecture Features**:
+- **Complete Isolation**: All external dependencies mocked (database, auth, file system)
+- **No Live Database**: Uses `unittest.mock` to simulate database operations
+- **Test Environment**: Uses test database credentials (`testdb`, `testuser`)
+- **Flask Test Client**: Provides isolated HTTP testing environment
+
+### Frontend Tests (TypeScript/Vitest)
+
+**Location**: `client/app/components/WorkflowBuilder/reducer.test.ts`
+
+**Test Coverage**:
+- Redux-style reducer logic testing
+- State management validation
+- User interaction simulation
+- Edge case handling
+
+## Running Tests
+
+### Backend Tests
+
+#### Unit Tests
+```bash
+cd server
+python -m pytest tests/test_db_functions.py -v --tb=short
+```
+
+#### Integration Tests
+```bash
+cd server
+python -m pytest tests/test_flask_endpoints.py -v --tb=short
+```
+
+#### Property-Based Tests
+```bash
+cd server
+python -m pytest tests/test_property_based.py -v --tb=short
+```
+
+#### Performance Tests
+```bash
+cd server
+python -m pytest tests/test_performance.py --run-performance -v
+```
+
+#### All Backend Tests
+```bash
+cd server
+python -m pytest tests/ -v --tb=short
+```
+
+### Frontend Tests
+
+#### Unit Tests
+```bash
+cd client
+npm test
+```
+
+#### Watch Mode
+```bash
+cd client
+npm run test:watch
+```
+
+#### Coverage
+```bash
+cd client
+npm run test -- --coverage
+```
+
+### Combined Test Run
+
+```bash
+# From project root
+./run-tests.sh
+```
+
+## Test Categories
+
+### 1. Unit Tests
+
+**Purpose**: Test individual functions in isolation
+**Characteristics**: Fast, focused, reliable
+**Coverage**: Core business logic, data transformation
+
+#### Backend Unit Tests (`test_db_functions.py`)
+- Workflow CRUD operations
+- Database query validation
+- Data transformation logic
+- Error handling
+
+#### Frontend Unit Tests (`reducer.test.ts`)
+- State management logic
+- Reducer function behavior
+- Action handling
+
+### 2. Integration Tests
+
+**Purpose**: Test component interactions
+**Characteristics**: Slower, more complex, realistic
+**Coverage**: API endpoints, authentication, workflows
+
+#### Backend Integration Tests (`test_flask_endpoints.py`)
+- Flask API endpoint testing
+- Authentication/authorization
+- Request/response validation
+- Error scenarios
+
+#### Integration Test Example:
+```python
+def test_creates_workflow_and_returns_it(client):
+    with patch("flask_server.create_workflow", return_value=123):
+        resp = client.post("/workflows", json={"name": "Test"})
+        assert resp.status_code == 200
+        assert json.loads(resp.data)["id"] == 123
+```
+
+### 3. Property-Based Tests
+
+**Purpose**: Find edge cases through random generation
+**Characteristics**: Comprehensive, surprising, slower
+**Coverage**: Input validation, boundary conditions
+
+#### Property-Based Tests (`test_property_based.py`)
+- Random data generation with Hypothesis
+- Edge case discovery
+- Input validation testing
+- Robustness verification
+
+#### Property-Based Test Example:
+```python
+@given(workflow_id=st.integers(min_value=1, max_value=1000000))
+def test_handles_various_workflow_ids(self, workflow_id):
+    with patch("db.execute_query", return_value=[]):
+        result = db.get_workflow(workflow_id)
+        assert result is None
+```
+
+### 4. Performance Tests
+
+**Purpose**: Ensure system scales with load
+**Characteristics**: Resource-intensive, benchmarked
+**Coverage**: Large datasets, memory usage, response times
+
+#### Performance Tests (`test_performance.py`)
+- Large dataset handling (100+ workflows)
+- Memory usage validation
+- Response time benchmarking
+- Scalability testing
+
+#### Performance Test Example:
+```python
+@pytest.mark.parametrize("num_workflows", [10, 50, 100, 500])
+def test_get_user_workflows_performance(self, benchmark, num_workflows):
+    workflows = generate_large_dataset(num_workflows)
+    result = benchmark(db.get_user_workflows, "testuser")
+    assert len(result) == num_workflows
+```
+
+### 5. Integration Workflow Tests
+
+**Purpose**: Test complete user journeys
+**Characteristics**: Complex, realistic, end-to-end
+**Coverage**: Multi-component workflows, error recovery
+
+#### Integration Workflow Tests (`test_integration.py`)
+- Complete user workflows
+- Multi-step operations
+- Error recovery scenarios
+- Authorization flows
+
+## Writing New Tests
+
+### Backend Test Template
+
+```python
+class TestNewFunction:
+    def test_normal_case(self):
+        """Test expected behavior with valid inputs"""
+        with patch("db.execute_query", return_value=[(1, "test")]):
+            result = function_under_test("valid_input")
+            assert result == expected_output
+
+    def test_edge_case(self):
+        """Test boundary conditions"""
+        with patch("db.execute_query", return_value=[]):
+            result = function_under_test("edge_case_input")
+            assert result is None
+
+    def test_error_case(self):
+        """Test error handling"""
+        with patch("db.execute_query", side_effect=Exception("DB Error")):
+            with pytest.raises(Exception):
+                function_under_test("invalid_input")
+```
+
+### Frontend Test Template
+
+```typescript
+describe('NewComponent', () => {
+  it('handles normal case', () => {
+    const state = createInitialState();
+    const result = reducer(state, { type: 'ACTION', payload: 'test' });
+    expect(result.someProperty).toBe('expected');
+  });
+
+  it('handles edge case', () => {
+    const state = createInitialState();
+    const result = reducer(state, { type: 'EDGE_CASE_ACTION' });
+    expect(result.someProperty).toBe('edge_expected');
+  });
+});
+```
+
+### Property-Based Test Template
+
+```python
+@given(valid_input=strategy_for_valid_inputs())
+def test_property_based_function(self, valid_input):
+    """Test with generated inputs to find edge cases"""
+    result = function_under_test(valid_input)
+    assert some_property_holds(result)
+```
+
+## Test Data and Mocking
+
+### Database Mocking
+
+All database operations are mocked to avoid requiring a live database:
+
+```python
+# In conftest.py
+_mock_cursor = MagicMock()
+_mock_cursor.fetchone.return_value = (1,)
+_mock_cursor.fetchall.return_value = []
+
+_mock_conn = MagicMock()
+_mock_conn.cursor.return_value = _mock_cursor
+
+_mock_pool = MagicMock()
+_mock_pool.getconn.return_value = _mock_conn
+
+sys.modules["psycopg2"] = _mock_psycopg2
+```
+
+### Authentication Mocking
+
+Authentication is mocked to simulate different user scenarios:
+
+```python
+def _auth(user="testuser"):
+    """Patch flask_server.getAuth to return (token, user)."""
+    return patch("flask_server.getAuth", return_value=("tok", user))
+```
+
+### External Service Mocking
+
+External dependencies are mocked:
+
+```python
+# Mock Tapis auth
+_mock_auth = MagicMock()
+_mock_auth.get_username.return_value = "testuser"
+sys.modules["iciflaskn"] = _mock_iciflaskn
+```
+
+## Debugging Tests
+
+### Backend Debugging
+
+```bash
+# Run with verbose output
+python -m pytest tests/test_file.py -v -s
+
+# Run with debugger
+python -m pytest tests/test_file.py --pdb
+
+# Run specific test with debugging
+python -m pytest tests/test_file.py::TestClass::test_method --pdb -s
+```
+
+### Frontend Debugging
+
+```bash
+# Run in watch mode for interactive debugging
+npm run test:watch
+
+# Run with coverage for detailed output
+npm run test -- --reporter=verbose
+```
+
+### Common Debugging Techniques
+
+1. **Print Statements**: Use `print()` for quick debugging (remove before commit)
+2. **Breakpoints**: Use `--pdb` for Python debugging
+3. **Mock Inspection**: Check mock call counts and arguments
+4. **Test Isolation**: Run tests individually to isolate issues
+
+## Continuous Integration
+
+### GitHub Actions Configuration
+
+The test suite is designed to run in CI/CD pipelines:
+
+```yaml
+# Example CI configuration
+- name: Run Backend Tests
+  run: |
+    conda activate harvestdb
+    cd server
+    python -m pytest tests/ -v --cov=.
+
+- name: Run Frontend Tests
+  run: |
+    cd client
+    npm test
+```
+
+### Test Requirements
+
+- **Fast tests**: Unit tests for every PR
+- **Comprehensive tests**: Integration tests for validation
+- **Performance tests**: Nightly builds for scalability
+- **Property tests**: Comprehensive validation weekly
+
+## Troubleshooting
+
+### Common Issues
+
+1. **Import Errors**: Ensure conda environment is activated
+2. **Mock Conflicts**: Check for conflicting patches in test setup
+3. **Database Errors**: Verify mocks are properly configured
+4. **Performance Test Failures**: May need more resources or longer timeouts
+
+### Debugging Tips
+
+- Use `pytest -s` to see print statements
+- Use `pytest --pdb` for interactive debugging
+- Use `--cov-report=term-missing` to see uncovered lines
+- Use `--hypothesis-show-statistics` for property test insights
+
+### Test Environment Issues
+
+```bash
+# Reset test environment
+cd server
+rm -rf .pytest_cache __pycache__
+python -m pytest tests/ -v
+
+# Clear frontend cache
+cd client
+rm -rf node_modules/.cache
+npm test
+```
+
+## Best Practices
+
+1. **Test Isolation**: Each test should be independent
+2. **Descriptive Names**: Test names should describe what they test
+3. **Arrange-Act-Assert**: Structure tests clearly
+4. **Mock External Dependencies**: Avoid network/database calls
+5. **Test Both Success and Failure Cases**: Comprehensive coverage
+6. **Use Fixtures**: Reuse test setup code
+7. **Keep Tests Fast**: Prefer unit tests for quick feedback
+
+## Coverage Goals
+
+- **Unit tests**: 95%+ line coverage
+- **Integration tests**: 80%+ endpoint coverage  
+- **Property tests**: Edge case validation
+- **Performance tests**: Scalability verification
+
+## Test Dependencies
+
+### Backend Requirements
+
+See `server/requirements-test.txt`:
+- `pytest>=7.0.0` - Core testing framework
+- `hypothesis>=6.70.0` - Property-based testing
+- `pytest-benchmark>=4.0.0` - Performance testing
+- `pytest-cov>=4.0.0` - Coverage reporting
+
+### Frontend Dependencies
+
+See `client/package.json`:
+- `vitest>=3.2.4` - Test runner
+- `@testing-library/react>=16.3.2` - React testing utilities
+- `jsdom>=27.0.1` - DOM environment
+
+## Contributing
+
+When adding new tests:
+
+1. **Follow existing patterns**: Use similar structure to existing tests
+2. **Add appropriate mocks**: Mock all external dependencies
+3. **Test edge cases**: Consider boundary conditions and error scenarios
+4. **Update documentation**: Add new test categories to this guide
+5. **Run full suite**: Ensure all tests pass before submitting
+
+## Test Results Interpretation
+
+### Success Indicators
+- **All tests pass**: Green checkmarks in output
+- **High coverage**: 90%+ line coverage
+- **Fast execution**: Unit tests complete in <2 minutes
+- **No warnings**: Clean test execution
+
+### Warning Signs
+- **Flaky tests**: Tests that sometimes fail
+- **Slow tests**: Tests taking >10 seconds
+- **Low coverage**: <80% line coverage
+- **Mock failures**: Incorrect mock setup
+
+---
+
+*Last updated: 2025-04-13*  
+*Maintainer: Harvest UI Development Team*
+
+
+######## DEV SETUP ########
+
+# harvest
+clone https://github.com/tapis-project/tapis-ui  use commit b7cf38a6ba08ba6460bbf5cd2ad604953dcdc62d
+use tapis ui patch
+npm run init-project(first time run dev subsequent times)
+
+from client dir run npm install
+replace node_moudles/@tapis/tapisui-api/dist/files/downloadStream.js with version in root dir
+
+use a conda env for the flask server.  harvest.yaml contains this env
+
+KT Video https://youtu.be/bnahUjwMegs
+
+
+================================================================================
+PROMPT TO PASTE IN PERPLEXITY AFTER ATTACHING THIS FILE:
+================================================================================
+
+You are helping me prepare for a software engineering interview about Harvest, an ICICLE digital-agriculture platform (Remix/React UI + Flask API + PostgreSQL + Tapis Jobs on HPC).
+
+I attached a private brief. Read it fully first (especially PROJECT_DATA_FLOW).
+
+Then:
+1) Give a 10-bullet architecture summary in your own words.
+2) Quiz me with 15 interview questions from junior→senior (auth, data flow, pipelines, OD→classifier→shapefile, Postgres vs Tapis FS, why Harvest is an orchestrator).
+3) After each of my answers, score me and correct gaps.
+4) Be ready for deep dives on flask_server.py, db.py, steps.py, and client utils.tsx conventions (Tapis-Token, hardcoded base URL).
+
+Do not assume any public GitHub access — use only this attached brief.

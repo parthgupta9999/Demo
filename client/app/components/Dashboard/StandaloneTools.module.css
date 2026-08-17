@@ -1,0 +1,29 @@
+.toolCard {
+  cursor: pointer;
+  transition: all 150ms ease;
+  background-color: var(--mantine-color-gray-0);
+}
+
+.toolCard:hover {
+  background-color: var(--mantine-color-orange-0);
+  border-color: var(--mantine-color-orange-4);
+}
+
+.toolLabel {
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.toolCard:hover .toolLabel {
+  color: var(--mantine-color-orange-7);
+}
+
+.externalIcon {
+  color: var(--mantine-color-gray-5);
+  flex-shrink: 0;
+}
+
+.toolCard:hover .externalIcon {
+  color: var(--mantine-color-orange-5);
+}

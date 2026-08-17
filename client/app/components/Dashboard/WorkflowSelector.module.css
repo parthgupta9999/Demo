@@ -1,0 +1,31 @@
+.workflowItem {
+  padding: var(--mantine-spacing-sm) var(--mantine-spacing-md);
+  border-radius: var(--mantine-radius-md);
+  border: 1px solid var(--mantine-color-gray-3);
+  background-color: var(--mantine-color-white);
+  transition: all 150ms ease;
+  width: 100%;
+}
+
+.workflowItem:hover {
+  background-color: var(--mantine-color-gray-0);
+  border-color: var(--mantine-color-gray-4);
+}
+
+.workflowItem[data-selected] {
+  background-color: var(--mantine-color-blue-0);
+  border-color: var(--mantine-color-blue-4);
+}
+
+.workflowItem[data-selected]:hover {
+  background-color: var(--mantine-color-blue-1);
+}
+
+.workflowIcon {
+  color: var(--mantine-color-gray-6);
+  flex-shrink: 0;
+}
+
+.workflowItem[data-selected] .workflowIcon {
+  color: var(--mantine-color-blue-6);
+}
